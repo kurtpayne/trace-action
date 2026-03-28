@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    name: Validate action.yml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate action.yml syntax
+        run: |
+          python3 -c "
+          import yaml, sys
+          with open('action.yml') as f:
+              d = yaml.safe_load(f)
+          required = ['name', 'description', 'runs']
+          for k in required:
+              assert k in d, f'Missing required key: {k}'
+          assert d['runs']['using'] == 'composite', 'Expected composite action'
+          print('action.yml is valid')
+          print(f'  name: {d[\"name\"]}')
+          print(f'  inputs: {list(d.get(\"inputs\", {}).keys())}')
+          print(f'  outputs: {list(d.get(\"outputs\", {}).keys())}')
+          print(f'  steps: {len(d[\"runs\"][\"steps\"])}')
+          "
+
+      - name: Check README exists and has required sections
+        run: |
+          python3 -c "
+          content = open('README.md').read()
+          required = ['Quick start', 'Inputs', 'Outputs', 'Providers']
+          for section in required:
+              assert section in content, f'README missing section: {section}'
+          print('README.md has all required sections')
+          "

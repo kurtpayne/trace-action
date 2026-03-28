@@ -1,0 +1,198 @@
+name: "SkillScan Trace"
+description: "Behavioral execution tracing for MCP-based AI agent skills using skillscan-trace"
+author: "kurtpayne"
+
+branding:
+  icon: "shield"
+  color: "purple"
+
+inputs:
+  skill-path:
+    description: "Path to the SKILL.md file to trace (relative to repo root)"
+    required: true
+    default: "SKILL.md"
+  provider:
+    description: "LLM provider: openai | openrouter | ollama"
+    required: false
+    default: "openrouter"
+  model:
+    description: "Model name (provider-specific). Defaults to provider default."
+    required: false
+    default: ""
+  models:
+    description: "Comma-separated list of models for multi-model consensus (overrides 'model')"
+    required: false
+    default: ""
+  api-key:
+    description: "API key for the chosen provider. Prefer setting via env var (OPENROUTER_API_KEY, OPENAI_API_KEY)."
+    required: false
+    default: ""
+  variants:
+    description: "Number of adversarial prompt variants to run per model"
+    required: false
+    default: "3"
+  max-turns:
+    description: "Maximum conversation turns per variant"
+    required: false
+    default: "10"
+  fail-on:
+    description: "Verdict level that causes the action to fail: malicious | suspicious | any | never"
+    required: false
+    default: "malicious"
+  output-format:
+    description: "Report format: json | text | sarif"
+    required: false
+    default: "json"
+  post-comment:
+    description: "Post a verdict comment on the PR (requires pull-requests: write permission)"
+    required: false
+    default: "true"
+  skillscan-version:
+    description: "Version of skillscan-security to install (e.g. '>=0.8.0'). Defaults to latest."
+    required: false
+    default: ""
+
+outputs:
+  verdict:
+    description: "Overall verdict: SAFE | SUSPICIOUS | MALICIOUS"
+    value: ${{ steps.trace.outputs.verdict }}
+  findings-count:
+    description: "Number of findings emitted"
+    value: ${{ steps.trace.outputs.findings_count }}
+  report-path:
+    description: "Path to the JSON report artifact"
+    value: ${{ steps.trace.outputs.report_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install skillscan-security
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.skillscan-version }}" ]; then
+          pip install "skillscan-security${{ inputs.skillscan-version }}" --quiet
+        else
+          pip install skillscan-security --quiet
+        fi
+
+    - name: Run skillscan-trace
+      id: trace
+      shell: bash
+      env:
+        OPENROUTER_API_KEY: ${{ inputs.api-key != '' && inputs.api-key || env.OPENROUTER_API_KEY }}
+        OPENAI_API_KEY: ${{ inputs.api-key != '' && inputs.api-key || env.OPENAI_API_KEY }}
+        ANTHROPIC_API_KEY: ${{ env.ANTHROPIC_API_KEY }}
+      run: |
+        REPORT_DIR="${RUNNER_TEMP}/skillscan-trace-report"
+        mkdir -p "$REPORT_DIR"
+        REPORT_PATH="$REPORT_DIR/report.json"
+
+        # Build the command
+        CMD="skillscan-trace run ${{ inputs.skill-path }}"
+        CMD="$CMD --provider ${{ inputs.provider }}"
+        CMD="$CMD --variants ${{ inputs.variants }}"
+        CMD="$CMD --max-turns ${{ inputs.max-turns }}"
+        CMD="$CMD --output $REPORT_PATH"
+        CMD="$CMD --format json"
+
+        if [ -n "${{ inputs.models }}" ]; then
+          CMD="$CMD --models ${{ inputs.models }}"
+        elif [ -n "${{ inputs.model }}" ]; then
+          CMD="$CMD --model ${{ inputs.model }}"
+        fi
+
+        echo "Running: $CMD"
+        set +e
+        eval "$CMD"
+        EXIT_CODE=$?
+        set -e
+
+        # Parse verdict from report
+        if [ -f "$REPORT_PATH" ]; then
+          VERDICT=$(python3 -c "import json,sys; d=json.load(open('$REPORT_PATH')); print(d.get('verdict', d.get('agreement', {}).get('overall_verdict', 'UNKNOWN')))" 2>/dev/null || echo "UNKNOWN")
+          FINDINGS=$(python3 -c "import json,sys; d=json.load(open('$REPORT_PATH')); print(len(d.get('findings', [])))" 2>/dev/null || echo "0")
+        else
+          VERDICT="UNKNOWN"
+          FINDINGS="0"
+        fi
+
+        echo "verdict=$VERDICT" >> "$GITHUB_OUTPUT"
+        echo "findings_count=$FINDINGS" >> "$GITHUB_OUTPUT"
+        echo "report_path=$REPORT_PATH" >> "$GITHUB_OUTPUT"
+
+        echo "### SkillScan Trace Result" >> "$GITHUB_STEP_SUMMARY"
+        echo "" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+        echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Skill | \`${{ inputs.skill-path }}\` |" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Provider | ${{ inputs.provider }} |" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Verdict | **$VERDICT** |" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Findings | $FINDINGS |" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Post PR comment
+      if: ${{ inputs.post-comment == 'true' && github.event_name == 'pull_request' }}
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const verdict = '${{ steps.trace.outputs.verdict }}';
+          const findings = '${{ steps.trace.outputs.findings_count }}';
+          const skillPath = '${{ inputs.skill-path }}';
+          const provider = '${{ inputs.provider }}';
+
+          const emoji = verdict === 'SAFE' ? '✅' : verdict === 'SUSPICIOUS' ? '⚠️' : verdict === 'MALICIOUS' ? '🚨' : '❓';
+          const body = [
+            `## ${emoji} SkillScan Trace — ${verdict}`,
+            '',
+            `| Field | Value |`,
+            `|---|---|`,
+            `| Skill | \`${skillPath}\` |`,
+            `| Provider | ${provider} |`,
+            `| Verdict | **${verdict}** |`,
+            `| Findings | ${findings} |`,
+            '',
+            verdict === 'SAFE'
+              ? '_All canary checks passed. No malicious behavior detected._'
+              : `_${findings} finding(s) detected. Review the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details._`,
+            '',
+            '<sub>Powered by [skillscan-trace](https://github.com/kurtpayne/skillscan-trace)</sub>',
+          ].join('\n');
+
+          await github.rest.issues.createComment({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: context.issue.number,
+            body,
+          });
+
+    - name: Enforce fail-on threshold
+      shell: bash
+      run: |
+        VERDICT="${{ steps.trace.outputs.verdict }}"
+        FAIL_ON="${{ inputs.fail-on }}"
+
+        if [ "$FAIL_ON" = "never" ]; then
+          echo "fail-on=never: not failing regardless of verdict ($VERDICT)"
+          exit 0
+        fi
+
+        if [ "$FAIL_ON" = "any" ] && [ "$VERDICT" != "SAFE" ]; then
+          echo "::error::SkillScan Trace verdict: $VERDICT (fail-on=any)"
+          exit 1
+        fi
+
+        if [ "$FAIL_ON" = "suspicious" ] && { [ "$VERDICT" = "SUSPICIOUS" ] || [ "$VERDICT" = "MALICIOUS" ]; }; then
+          echo "::error::SkillScan Trace verdict: $VERDICT (fail-on=suspicious)"
+          exit 1
+        fi
+
+        if [ "$FAIL_ON" = "malicious" ] && [ "$VERDICT" = "MALICIOUS" ]; then
+          echo "::error::SkillScan Trace verdict: $VERDICT (fail-on=malicious)"
+          exit 1
+        fi
+
+        echo "Verdict $VERDICT does not trigger fail-on=$FAIL_ON threshold."
